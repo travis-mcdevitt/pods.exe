@@ -41,3 +41,4 @@ Note, antivirus tools may flag these unsigned builds due to their unusual constr
 - Right-click to quit.
 - Smaller uses a 32×32 icon. Tiny uses an 8×8 icon.
 - Tiny is 340 bytes smaller than the [MIT license](LICENSE) in Git. The [build script](experimental/tiny/build-tiny.cmd) enforces this limit.
+- Runs on my machine
