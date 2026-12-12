@@ -25,7 +25,7 @@ Uncheck **Start with Windows**, then delete `pods.exe`.
 
 ## <img src="pods/assets/icon-tiny.ico" width="40" height="40" alt=""> Tiny editions (experimental)
 
-Inspired by [Tiny Tool Town](https://www.tinytooltown.com/) (h/t [Small Piano](https://github.com/InkboxSoftware/smallEXE/tree/main/smallPiano)).
+Inspired by [Tiny Tool Town](https://www.tinytooltown.com/)
 
 | Download | Source | Bytes |
 | --- | --- | ---: |
