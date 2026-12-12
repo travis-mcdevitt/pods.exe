@@ -1,0 +1,21 @@
+# Everything here is about making pods.exe small. Together it takes the exe from 295 KB to 84 KB.
+
+[build]
+target = "x86_64-pc-windows-msvc"
+
+# Rebuild Rust's standard library for size rather than speed.
+[unstable]
+build-std = ["std", "panic_abort"]
+build-std-features = ["optimize_for_size"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # If something goes badly wrong, just stop: leave out the code that would print why.
+    "-Zunstable-options", "-Cpanic=immediate-abort",
+
+    # Use the C runtime that is built into Windows 10 and 11 instead of bundling a copy,
+    # and bundle only the small Visual C++ part that Windows doesn't include.
+    "-Ctarget-feature=+crt-static",
+    "-Clink-arg=/NODEFAULTLIB:libucrt.lib",
+    "-Clink-arg=/DEFAULTLIB:ucrt.lib",
+]

@@ -1,0 +1,230 @@
+; pods-tiny | Windows x86 machine code | one pair of hex digits per byte
+
+; build-tiny.cmd writes the hex pairs in order. The offset after each semicolon is hexadecimal.
+
+; Windows loads this PE32 GUI at 0x400000. The entry point is start. Words and addresses are little-endian.
+
+; A timer checks Core Audio. Left-click toggles Bluetooth playback and capture endpoints. Right-click quits.
+
+; image:
+4D 5A 00 00 50 45 00 00                           ; 0000  DOS and PE signatures.
+4C 01 01 00                                       ; 0008  i386, one section. The section count is also CreateIcon's lookup hint.
+43 72 65 61 74 65 49 63 6F 6E 00 00               ; 000C  CreateIcon, in the unused timestamp and COFF symbol fields.
+60 00 03 01                                       ; 0018  96-byte optional header, so the section header overlaps the data directories. Executable x86 image with a fixed base.
+0B 01                                             ; 001C  PE32. Also the lookup hint for CoInitialize.
+43 6F 49 6E 69 74 69 61 6C 69 7A 65 00 00         ; 001E  CoInitialize, in the unused linker version and size hints.
+96 01 00 00                                       ; 002C  Entry point RVA. The last two bytes are also SetTimer's lookup hint.
+53 65 74 54 69 6D 65 72                           ; 0030  SetTimer, in the unused code and data base hints.
+00 00 40 00                                       ; 0038  Preferred image base. Its first zero byte also ends SetTimer.
+04 00 00 00                                       ; 003C  Section alignment. The DOS e_lfanew at this same offset points to PE at 4.
+04 00 00 00                                       ; 0040  File alignment.
+73 68 65 6C 6C 33 32 00                           ; 0044  shell32, in the unused Windows and image version fields.
+06 00 00 00                                       ; 004C  GUI subsystem version 6.0.
+00 00 00 00                                       ; 0050  Reserved.
+DC 02 00 00 A4 00 00 00                           ; 0054  SizeOfImage and SizeOfHeaders.
+
+; template:
+; The 24 bytes starting at the checksum also form a DLGTEMPLATE.
+00 00 00 80 02 00 00 09                           ; 005C  WS_POPUP in the checksum field. GUI subsystem with NX and NO_BIND. Together they set WS_EX_NOACTIVATE.
+00 00 10 00 00 10 00 00 00 00 00 00 00 00 00 00   ; 0064  Stack reserve and commit. Default process heap. No controls, zero width and height.
+00 00 00 00                                       ; 0074  Loader flags.
+02 00 00 00                                       ; 0078  Two data directories.
+
+; section_header:
+00 00 00 00 00 00 00 00                           ; 007C  No exports. Also the unused section name.
+B4 00 00 00 A4 00 00 00                           ; 0084  Import directory RVA and size. Also the section's virtual size and RVA.
+38 02 00 00 A4 00 00 00                           ; 008C  Raw size and raw offset. The last two bytes are also EndDialog's lookup hint.
+45 6E 64 44 69 61 6C 6F 67 00 00 00               ; 0094  EndDialog, in the unused section relocation and line-number fields.
+60 00 00 E0                                       ; 00A0  Code, initialized data, read/write/execute.
+
+; section:
+
+; iat_user32:
+7C 01 00 00                                       ; 00A4  DialogBoxIndirectParamA import address slot.
+92 00 00 00                                       ; 00A8  EndDialog import address slot.
+2E 00 00 00                                       ; 00AC  SetTimer import address slot.
+0A 00 00 00                                       ; 00B0  CreateIcon import address slot.
+
+; imports:
+00 00 00 00                                       ; 00B4  End of user32 imports. No separate lookup table for shell32.
+
+; icons:
+6F 6C 65 33 32 00 00 00                           ; 00B8  ole32 in the timestamp and forwarder fields. The dim and bright icon handles replace it after loading.
+44 00 00 00 F0 00 00 00                           ; 00C0  shell32 name and imports.
+00 00 00 00                                       ; 00C8  user32 import descriptor.
+
+; iat_ole32:
+1C 00 00 00 00 00 00 00                           ; 00CC  CoInitialize and its terminator in the user32 timestamp and forwarder fields.
+
+; nid:
+E8 01 00 00 A4 00 00 00                           ; 00D4  The user32 name offset is also the 488-byte NOTIFYICONDATAA V2 size. The owner HWND replaces the import pointer.
+00 00 00 00                                       ; 00DC  ole32 descriptor. No separate lookup table. Tray icon ID zero.
+03 00 00 00                                       ; 00E0  NIF_MESSAGE | NIF_ICON.
+80 80 00 00                                       ; 00E4  Tray callback message.
+B8 00 00 00 CC 00 00 00                           ; 00E8  ole32 name and imports. The selected icon replaces the name pointer.
+
+; iat_shell32:
+C8 02 00 00                                       ; 00F0  Shell_NotifyIcon import address slot.
+66 00 00 80                                       ; 00F4  SHCoCreateInstance, ordinal 102 in the x86 Windows SDK shell32.lib.
+C3 00 00 80                                       ; 00F8  SHFree, ordinal 195 in the same library.
+00 00 00 00                                       ; 00FC  End of shell32 imports. Also ends the import directory.
+
+; glyph:
+; The earbud rows are stored bottom first.
+06                                                ; 0100  .....##.
+06                                                ; 0101  .....##.
+06                                                ; 0102  .....##.
+0E                                                ; 0103  ....###.
+3E                                                ; 0104  ..#####.
+7C                                                ; 0105  .#####..
+7C                                                ; 0106  .#####..
+38                                                ; 0107  ..###...
+
+; audio_calls:
+; Each row describes one Windows call in x86 push order. The comment starts with the output offset from EBX.
+; The loop pushes the output pointer first. 00..18 are constants, 24..7F point into the image at EBP + byte,
+; and 80..FF read a DWORD at EBX + byte - 80. The final byte is 19 for SHCoCreateInstance or 19 + vtable index.
+36 00 26 00 19                                    ; 0108  00  SHCoCreateInstance takes the IID, no outer object, the CLSID and a NULL class name.
+0F 02 80 1C                                       ; 010D  04  EnumAudioEndpoints for playback and capture in every state.
+
+; each:
+D4 84 1D                                          ; 0111  08  Item at the current endpoint index.
+00 01 46 88 1C                                    ; 0114  0C  Activate IDeviceTopology.
+00 8C 1D                                          ; 0119  10  GetConnector number zero.
+90 23                                             ; 011C  14  GetDeviceIdConnectedTo returns the adapter ID string.
+94 80 1E                                          ; 011E  18  GetDevice opens the adapter by ID.
+00 01 56 98 1C                                    ; 0121  1C  Activate IKsControl on the adapter.
+00 00 18 66 9C 1C                                 ; 0126  20  KsProperty checks Bluetooth support or toggles the link. No value buffer.
+88 1F                                             ; 012C  24  GetState reads the original endpoint only if the Bluetooth request succeeded.
+
+; cls:
+95 03 DE BC 2F E5 7C 46 8E 3D C4 57 92 91 69 2E   ; 012E  CLSID_MMDeviceEnumerator.
+
+; enum_iid:
+D2 64 56 A9 14 96 35 4F A7 46 DE 8D B6 36 17 E6   ; 013E  IID_IMMDeviceEnumerator.
+
+; topo_iid:
+7E 40 07 2A 97 64 18 4A 97 87 32 F7 9B D0 D9 8F   ; 014E  IID_IDeviceTopology.
+
+; ks_iid:
+85 46 F5 28 FD 06 D2 11 B2 7A 00 A0 C9 22 31 96   ; 015E  IID_IKsControl.
+
+; req:
+40 6C A0 7F F6 B8 7E 4C 85 56 E8 C3 3A 12 E5 4D   ; 016E  Bluetooth audio reconnect property set.
+
+; dialog_name:
+; The two bytes before each imported name also serve as its lookup hint.
+; After loading, the first eight bytes hold the Bluetooth property ID and flags.
+; The initial SETSUPPORT ignores the ID. Each scan saves 0 (connect) or 1 (disconnect) for the next click.
+44 69 61 6C 6F 67 42 6F 78 49 6E 64 69 72 65 63 74 50 61 72 61 6D 41 00 ; 017E  DialogBoxIndirectParamA
+
+; start:
+BB D4 00 40 00                                    ; 0196  EBX points to the tray data at startup.
+55 89 E5                                          ; 019B  Keep the entry stack pointer while the two pixel buffers are built.
+BE 70 70 70 70                                    ; 019E  Premultiplied translucent white for the disconnected earbud.
+
+; paint:
+6A C0 59                                          ; 01A3  Count bits from -64 to -1 relative to the end of the glyph.
+
+; pixel:
+0F A3 4B 34 19 C0 21 F0 50 41 75 F4               ; 01A6  Read a silhouette bit, choose its color and push a BGRA pixel, bottom right to top left.
+54 8D 53 99 52                                    ; 01B2  Pass the pixels and the AND mask at 006D. Every other byte is zero for all eight rows.
+6A 20 6A 01 6A 08 6A 08 50                        ; 01B7  32 bpp, one plane, eight by eight. The top-left transparent pixel supplies a NULL module handle.
+FF 53 DC                                          ; 01C0  Call CreateIcon.
+46 74 08                                          ; 01C3  Increment the color. Only opaque white (-1) becomes zero.
+89 43 E4 83 CE FF                                 ; 01C6  Save the dim icon and select opaque white.
+EB D5                                             ; 01CC  Continue at paint.
+
+; painted:
+89 43 E8                                          ; 01CE  Save the bright icon. ESI is now zero for the dialog arguments.
+56 FF 53 F8                                       ; 01D1  Initialize COM on the dialog thread.
+56 68 EF 01 40 00 56 8D 43 88 50 56 FF 53 D0 C9 C3 ; 01D5  Run the dialog with the template at 005C. Discard both pixel buffers and return.
+00 00                                             ; 01E6  Place the user32 name at the tray structure size.
+
+; dll_user32:
+75 73 65 72 33 32 00                              ; 01E8  user32
+
+; dialog:
+31 C0 99 60 97 BD 08 01 40 00                     ; 01EF  Save zero for the dialog result and endpoint index. EDI counts results from zero. EBP points to the call table.
+8D 74 24 24 AD 91 AD                              ; 01F9  ECX holds the window. EAX holds the message. ESI points at wParam.
+66 2D 10 01 74 27                                 ; 0200  Subtract WM_INITDIALOG. A match starts the timer.
+83 F8 03 74 2E                                    ; 0206  WM_TIMER refreshes headphone state.
+66 3D 70 7F 75 18                                 ; 020B  Only the shell callback carries icon clicks.
+AD AD 2C 02 74 26                                 ; 0211  Skip wParam and read the mouse message in lParam. WM_LBUTTONUP requests GET.
+3C 03 75 0E                                       ; 0217  WM_RBUTTONUP quits.
+52 51 8D 45 CC 50 6A 02                           ; 021B  Push EndDialog's result and window, then delete the tray icon.
+FF 55 E8                                          ; 0223  Call Shell_NotifyIcon.
+FF 55 A0                                          ; 0226  Call EndDialog.
+
+; unhandled:
+61 C2 10 00                                       ; 0229  Restore the callback registers. The saved EAX returns FALSE for default dialog handling.
+
+; init_timer:
+89 4D D0                                          ; 022D  Record the callback window handle.
+B4 04 52 50 52 51                                 ; 0230  Start a 1,024 ms timer on the dialog.
+FF 55 A4                                          ; 0236  Call SetTimer.
+
+; poll:
+31 D2 B2 FF                                       ; 0239  Seed 255 for a poll. A click arrives with EDX still zero.
+
+; scan:
+42                                                ; 023D  Select SETSUPPORT (256) for a poll or GET (1) for a click.
+89 55 7A 60 60 89 E3                              ; 023E  Store the request flags. Two register saves reserve 64 bytes of scratch space at EBX.
+89 EE                                             ; 0245  ESI starts at the first audio call.
+
+; begin:
+8D 04 BB                                          ; 0247  Pass the address of the next DWORD result.
+
+; push:
+50                                                ; 024A  Push the result address, a constant or a GUID pointer.
+
+; read:
+31 C0 AC 3C 19 72 F8                              ; 024B  Read a byte. Push small integers directly.
+74 19 3C 24 72 0D                                 ; 0252  A method number ends the argument list.
+7D 07                                             ; 0258  Use the signed result of the same comparison to distinguish pointers from slots.
+8B 4C 03 80 51 EB EA                              ; 025A  Push an earlier result or the endpoint index. The last such argument is the interface.
+
+; global:
+01 E8 EB E5                                       ; 0261  Turn a static data offset into a pointer.
+
+; invoke:
+8B 09 FF 54 81 9C                                 ; 0265  Read the vtable from the interface in ECX and call the selected method.
+EB 03                                             ; 026B  Check the HRESULT.
+
+; create:
+FF 55 EC                                          ; 026D  SHCoCreateInstance opens the multimedia device enumerator.
+
+; result:
+85 C0 78 0C                                       ; 0270  A failed call stops this endpoint. A failed Item ends the scan.
+47 83 FF 0A 75 CD                                 ; 0274  Count the result. After the tenth call, the endpoint state is ready.
+8B 43 24 09 43 4C                                 ; 027A  Accumulate endpoint state. The saved stack pointer at 4C starts with bit zero clear.
+
+; cleanup:
+4F 78 25                                          ; 0280  Walk successful results backwards. A negative index ends the scan.
+83 FF 08 73 F8                                    ; 0283  Skip the two scalar results.
+8B 04 BB 50 83 FF 05 74 07                        ; 0288  Only result 5 is an allocated string.
+8B 00 FF 50 08 EB 03                              ; 0291  IUnknown::Release.
+
+; free:
+FF 55 F0                                          ; 0298  SHFree releases the adapter ID through the shared Shell and COM allocator on Windows 11.
+
+; check:
+83 FF 02 75 E0                                    ; 029B  After releasing the endpoint, keep the first two interfaces for the next Item.
+FF 43 54 8D 75 09 EB 9F                           ; 02A0  Increment the index in the saved EDX slot at 54 and resume at Item.
+
+; show:
+F7 DF                                             ; 02A8  Turn the final index of -1 into the active-state mask and NIM_MODIFY (1).
+8B 43 4C 21 F8 89 45 76                           ; 02AA  DEVICE_STATE_ACTIVE is bit zero. Store the next request ID.
+8B 44 85 B0 89 45 E0                              ; 02B2  Select the dim or bright earbud.
+8D 75 CC                                          ; 02B9  Point ESI at the tray icon data.
+
+; notify:
+56 57 FF 55 E8                                    ; 02BC  Call Shell_NotifyIcon with NIM_MODIFY, then NIM_ADD.
+4F 79 F8                                          ; 02C1  Adding only succeeds if Explorer no longer has the icon.
+61 61 61 C2 10 00                                 ; 02C4  Drop the scratch frame, restore registers and return FALSE.
+
+; tray_name:
+53 68 65 6C 6C 5F 4E 6F 74 69 66 79 49 63 6F 6E 00 ; 02CA  Shell_NotifyIcon
+00                                                ; 02DB  Pad to four-byte alignment.
+
+; file_end:
