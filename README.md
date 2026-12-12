@@ -12,7 +12,7 @@ Connect headphones in one click.
 
 ### Features
 
-- The [tray icon](https://support.microsoft.com/en-us/windows/experience/personalization/customize-the-taskbar-in-windows) shows connection status, matches the taskbar theme, and spins as connections change.
+- The [tray icon]([https://support.microsoft.com/en-us/windows/experience/personalization/customize-the-taskbar-in-windows](https://support.microsoft.com/en-us/windows/experience/personalization/customize-the-taskbar-in-windows#:~:text=To%20customize%20the%20system%20tray%20area%3A)) shows connection status, matches the taskbar theme, and spins as connections change.
 - Click to connect and route audio to your headphones. Click again to disconnect.
 - Hover for the name and battery level (if available).
 - Right-click to choose headphones or open Bluetooth settings.
