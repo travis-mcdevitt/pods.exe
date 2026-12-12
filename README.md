@@ -2,7 +2,7 @@
 
 Connect headphones in one click.
 
-<img src="pods/assets/pods-tray.png" width="480" alt="The pods.exe earbud icon in the Windows system tray beside the 7:32 PM clock.">
+<img src="pods/assets/pods-readme.png" width="480" alt="The connected pods.exe earbud icon in the Windows system tray beside the 7:32 PM clock.">
 
 ### Install
 
