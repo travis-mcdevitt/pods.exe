@@ -11,10 +11,18 @@ build-std-features = ["optimize_for_size"]
 [target.x86_64-pc-windows-msvc]
 rustflags = [
     # If something goes badly wrong, just stop: leave out the code that would print why.
-    "-Zunstable-options", "-Cpanic=immediate-abort",
+    "-Zunstable-options", "-Zpanic_abort_tests", "-Cpanic=immediate-abort",
 
     # Use the C runtime that is built into Windows 10 and 11 instead of bundling a copy,
     # and bundle only the small Visual C++ part that Windows doesn't include.
+    "-Ctarget-feature=+crt-static",
+    "-Clink-arg=/NODEFAULTLIB:libucrt.lib",
+    "-Clink-arg=/DEFAULTLIB:ucrt.lib",
+]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = [
+    "-Zunstable-options", "-Zpanic_abort_tests", "-Cpanic=immediate-abort",
     "-Ctarget-feature=+crt-static",
     "-Clink-arg=/NODEFAULTLIB:libucrt.lib",
     "-Clink-arg=/DEFAULTLIB:ucrt.lib",

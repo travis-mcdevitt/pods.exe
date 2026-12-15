@@ -2,7 +2,8 @@
 //!
 //!   connected      solid
 //!   disconnected   faded
-//!   unavailable    faded, with a slash through it
+//!   unavailable    dimmed neutral (no slash)
+//!   radio off      faded, with a slash through it (confirmed off/disabled radio only)
 //!   busy           smaller, with a spinner turning around it: clockwise while connecting,
 //!                  the other way while disconnecting
 //!
@@ -10,17 +11,24 @@
 //! earbud? Points inside are painted, points near the edge are painted partly, and that gives
 //! smooth outlines at any size without a graphics library.
 
-use crate::bluetooth::Link;
 use std::f32::consts::TAU;
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 use windows::core::Result;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    Connected,
+    Disconnected,
+    Unavailable,
+    RadioOff,
+}
+
 /// The icon for a state, coloured to suit the taskbar. The caller destroys it.
 /// `spin` is how far round the spinner is, from 0 to 1, or None for no spinner.
 /// A negative `spin` turns the other way.
-pub fn icon(link: Link, light_taskbar: bool, size: i32, spin: Option<f32>) -> Result<HICON> {
-    let pixels = paint(link, light_taskbar, size as usize, spin);
+pub fn icon(appearance: Appearance, light_taskbar: bool, size: i32, spin: Option<f32>) -> Result<HICON> {
+    let pixels = paint(appearance, light_taskbar, size as usize, spin);
     let mask = vec![0u8; pixels.len() / 4];
 
     unsafe {
@@ -39,9 +47,13 @@ pub fn icon(link: Link, light_taskbar: bool, size: i32, spin: Option<f32>) -> Re
 }
 
 /// Paints the icon as rows of blue, green, red, alpha bytes.
-fn paint(link: Link, light_taskbar: bool, size: usize, spin: Option<f32>) -> Vec<u8> {
+fn paint(appearance: Appearance, light_taskbar: bool, size: usize, spin: Option<f32>) -> Vec<u8> {
     let ink = if light_taskbar { 0 } else { 255 };
-    let strength = if link == Link::Connected { 1.0 } else { 0.43 };
+    let strength = match appearance {
+        Appearance::Connected => 1.0,
+        Appearance::Disconnected | Appearance::RadioOff => 0.43,
+        Appearance::Unavailable => 0.28,
+    };
     let zoom = size as f32 / 16.0;
 
     // While the spinner turns, the earbud shrinks towards the middle to make room for it.
@@ -54,7 +66,7 @@ fn paint(link: Link, light_taskbar: bool, size: usize, spin: Option<f32>) -> Vec
             let (x, y) = ((column as f32 + 0.5) / zoom - 8.0, (row as f32 + 0.5) / zoom - 8.0);
 
             let mut alpha = coverage(earbud(x / shrink, y / shrink) * shrink, zoom) * strength;
-            if link == Link::Unavailable {
+            if appearance == Appearance::RadioOff {
                 alpha = alpha.max(coverage(slash(x, y), zoom));
             }
             if let Some(turn) = spin {

@@ -1,14 +1,18 @@
 //! The tray icon: shows whether your headphones are connected, and connects them when clicked.
 
 use crate::bluetooth::{self, Headphones, Link};
-use crate::{chooser, glyph, settings, shortcut};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use crate::glyph::Appearance;
+use crate::radio::{RadioStatus, RadioWatcher};
+use crate::{chooser, device, glyph, settings, shortcut};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW, ShellExecuteW,
@@ -18,39 +22,155 @@ use windows::core::{HSTRING, PCSTR, w};
 
 /// The user clicked the icon; `lparam` says with which button.
 const CLICKED: u32 = WM_APP + 1;
-/// An audio device came or went.
-const CHANGED: u32 = WM_APP + 2;
 /// An attempt to connect finished; `wparam` is 1 if it worked.
 const CONNECTED: u32 = WM_APP + 3;
 /// Time to ask which headphones the icon should stand for.
 const CHOOSE: u32 = WM_APP + 4;
+/// A background refresh finished and placed a fresh snapshot in `WORKER`.
+const REFRESHED: u32 = WM_APP + 5;
 
-/// Timers: one looks at the battery now and then, one draws each frame of the spinner.
+/// Timers: battery check while connected, spinner frames, and bounded fallback refresh.
 const BATTERY_CHECK: usize = 1;
 const SPINNER: usize = 2;
+const FALLBACK_REFRESH: usize = 3;
+
+const FALLBACK_INTERVAL_MS: u32 = 15_000;
 
 /// The spinner goes round about once a second.
 const FRAMES_PER_TURN: u32 = 16;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Busy {
     No,
     Connecting,
     Disconnecting,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Selected {
+    Found(Headphones),
+    Missing { id: String, name: Option<String> },
+    None,
+}
+
+impl Selected {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Selected::Found(h) => Some(&h.id),
+            Selected::Missing { id, .. } => Some(id),
+            Selected::None => None,
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Selected::Found(h) => Some(&h.name),
+            Selected::Missing { name, .. } => name.as_deref(),
+            Selected::None => None,
+        }
+    }
+
+    fn found(&self) -> Option<&Headphones> {
+        match self {
+            Selected::Found(h) => Some(h),
+            _ => None,
+        }
+    }
+}
+
+struct Snapshot {
+    scan_ok: bool,
+    all: Vec<Headphones>,
+    radio: RadioStatus,
+    radio_watched: bool,
+    for_click: bool,
+}
+
+struct WorkerState {
+    pending: bool,
+    for_click: bool,
+    stop: bool,
+    latest: Option<Snapshot>,
+}
+
+#[derive(Clone)]
+struct WorkerSignal {
+    inner: Arc<(Mutex<WorkerState>, Condvar)>,
+}
+
+impl WorkerSignal {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(WorkerState {
+                    pending: true,
+                    for_click: false,
+                    stop: false,
+                    latest: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
+
+    fn request(&self, for_click: bool) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending = true;
+        state.for_click |= for_click;
+        cv.notify_one();
+    }
+
+    fn take_latest(&self) -> Option<Snapshot> {
+        let (lock, _) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.latest.take()
+    }
+
+    fn stop(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stop = true;
+        cv.notify_one();
+    }
+}
+
 /// What the icon currently shows.
 struct Shown {
     all: Vec<Headphones>,
-    mine: Option<Headphones>,
+    selected: Selected,
+    last_chosen_name: Option<String>,
+    scan_ok: bool,
+    radio: RadioStatus,
+    pnp_watched: bool,
+    first_refresh_done: bool,
+    pending_click: bool,
     busy: Busy,
     /// How many frames the spinner has drawn since it started.
     frame: u32,
     /// One of the app's two small windows is open, so a second must not open on top of it.
     asking: bool,
+    worker: Option<WorkerSignal>,
 }
 
-static SHOWN: Mutex<Shown> = Mutex::new(Shown { all: Vec::new(), mine: None, busy: Busy::No, frame: 0, asking: false });
+static SHOWN: Mutex<Shown> = Mutex::new(Shown {
+    all: Vec::new(),
+    selected: Selected::None,
+    last_chosen_name: None,
+    scan_ok: true,
+    radio: RadioStatus::Unknown,
+    pnp_watched: false,
+    first_refresh_done: false,
+    pending_click: false,
+    busy: Busy::No,
+    frame: 0,
+    asking: false,
+    worker: None,
+});
 
 /// Everything here runs on one thread, taking turns, so this never has to wait.
 fn state() -> MutexGuard<'static, Shown> {
@@ -95,25 +215,104 @@ pub fn run() {
         );
         let Ok(window) = window else { return };
 
-        let address = window.0 as usize;
-        _ = bluetooth::watch(move || _ = PostMessageW(Some(HWND(address as _)), CHANGED, WPARAM(0), LPARAM(0)));
+        let signal = WorkerSignal::new();
+        let worker_thread = spawn_refresh_worker(window, signal.clone_handle());
+
+        let audio_signal = signal.clone_handle();
+        let _audio_watch = bluetooth::watch(move || audio_signal.request(false)).ok();
+
+        let pnp_signal = signal.clone_handle();
+        let pnp_watch = device::watch_bluetooth_interfaces(move || pnp_signal.request(false));
+
+        {
+            let mut shown = state();
+            shown.pnp_watched = pnp_watch.is_some();
+            shown.worker = Some(signal.clone_handle());
+        }
+
         use_shortcut(window, settings::shortcut());
-        refresh(window);
+        draw(window);
 
         // If pods.exe has been moved, starting with Windows should follow it to its new place.
         if settings::starts_with_windows() {
             settings::start_with_windows(true);
         }
 
-        // A first run with no headphones to choose from: say so, or the app would seem to do nothing.
-        if settings::chosen().is_none() && state().all.is_empty() {
-            choose(window);
-        }
-
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             DispatchMessageW(&message);
         }
+
+        // Clean shutdown: stop worker thread and drop event subscriptions deterministically.
+        signal.stop();
+        state().worker = None;
+        if let Some(handle) = worker_thread {
+            _ = handle.join();
+        }
+        drop(pnp_watch);
+        drop(_audio_watch);
+    }
+}
+
+fn spawn_refresh_worker(window: HWND, signal: WorkerSignal) -> Option<std::thread::JoinHandle<()>> {
+    let address = window.0 as usize;
+    std::thread::Builder::new()
+        .name("pods-refresh".into())
+        .spawn(move || {
+            unsafe {
+                if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                    return;
+                }
+            }
+            let mut radio_watcher = RadioWatcher::new();
+            let (lock, cv) = &*signal.inner;
+
+            loop {
+                let for_click = {
+                    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !guard.pending && !guard.stop {
+                        guard = cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if guard.stop {
+                        break;
+                    }
+                    guard.pending = false;
+                    let click = guard.for_click;
+                    guard.for_click = false;
+                    click
+                };
+
+                let (scan_ok, all) = match bluetooth::scan() {
+                    Ok(devices) => (true, devices),
+                    Err(_) => (false, Vec::new()),
+                };
+
+                let radio_signal = signal.clone_handle();
+                let radio = radio_watcher.observe(move || radio_signal.request(false));
+
+                {
+                    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let carry_click = guard.latest.as_ref().is_some_and(|s| s.for_click);
+                    guard.latest = Some(Snapshot {
+                        scan_ok,
+                        all,
+                        radio: radio.status,
+                        radio_watched: radio.subscribed,
+                        for_click: for_click || carry_click,
+                    });
+                }
+
+                unsafe {
+                    _ = PostMessageW(Some(HWND(address as _)), REFRESHED, WPARAM(0), LPARAM(0));
+                }
+            }
+        })
+        .ok()
+}
+
+fn request_refresh(for_click: bool) {
+    if let Some(worker) = state().worker.as_ref().map(WorkerSignal::clone_handle) {
+        worker.request(for_click);
     }
 }
 
@@ -125,12 +324,22 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         WM_HOTKEY => toggle(window),
         CONNECTED => connected(window, wparam.0 == 1),
         CHOOSE => choose(window),
+        REFRESHED => apply_refresh(window),
         WM_TIMER if wparam.0 == SPINNER => spin(window),
-        CHANGED | WM_TIMER => refresh(window),
+        WM_TIMER if wparam.0 == BATTERY_CHECK || wparam.0 == FALLBACK_REFRESH => request_refresh(false),
+        WM_POWERBROADCAST
+            if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize
+                || wparam.0 == PBT_APMRESUMESUSPEND as usize =>
+        {
+            request_refresh(false);
+        }
         // The taskbar may have changed colour, or restarted and lost the icon.
         WM_SETTINGCHANGE => draw(window),
         message if message == taskbar_restarted() => draw(window),
         WM_DESTROY => unsafe {
+            _ = KillTimer(Some(window), BATTERY_CHECK);
+            _ = KillTimer(Some(window), SPINNER);
+            _ = KillTimer(Some(window), FALLBACK_REFRESH);
             _ = Shell_NotifyIconW(NIM_DELETE, &tray_icon(window));
             PostQuitMessage(0);
         },
@@ -139,37 +348,101 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
     LRESULT(0)
 }
 
-/// Looks at the headphones again and redraws the icon to match.
-fn refresh(window: HWND) {
-    // Device changes arrive in bursts; one look covers every change still waiting in the queue.
+/// Applies the latest background snapshot on the UI thread and redraws the tray icon.
+fn apply_refresh(window: HWND) {
     let mut waiting = MSG::default();
-    while unsafe { PeekMessageW(&mut waiting, Some(window), CHANGED, CHANGED, PM_REMOVE) }.as_bool() {}
+    while unsafe { PeekMessageW(&mut waiting, Some(window), REFRESHED, REFRESHED, PM_REMOVE) }.as_bool() {}
 
-    let all = bluetooth::scan();
+    let snapshot = {
+        let shown = state();
+        shown.worker.as_ref().and_then(WorkerSignal::take_latest)
+    };
+    let Some(snapshot) = snapshot else { return };
+
     let chosen = settings::chosen();
 
-    // Until the user chooses, stand for the likeliest pair: `scan` lists those first.
-    let mine = (all.iter().find(|headphones| Some(&headphones.id) == chosen.as_ref()))
-        .or(all.first())
-        .cloned();
+    let (should_prompt_first_run, should_prompt_chooser, run_click, is_connected, needs_fallback) = {
+        let mut shown = state();
+        let selected = resolve_selection(
+            chosen.as_deref(),
+            &snapshot.all,
+            shown.last_chosen_name.as_deref(),
+        );
+        if let Selected::Found(ref h) = selected
+            && chosen.is_some()
+        {
+            shown.last_chosen_name = Some(h.name.clone());
+        }
+
+        let first_run = !shown.first_refresh_done;
+        shown.first_refresh_done = true;
+        shown.scan_ok = snapshot.scan_ok;
+        shown.all = snapshot.all;
+        shown.selected = selected;
+        shown.radio = snapshot.radio;
+
+        let run_click = snapshot.for_click && shown.pending_click && shown.busy == Busy::No;
+        if snapshot.for_click {
+            shown.pending_click = false;
+        }
+
+        let is_connected = shown.selected.found().is_some_and(|h| h.link == Link::Connected);
+        let needs_fallback = !snapshot.radio_watched
+            || !shown.pnp_watched
+            || snapshot.radio == RadioStatus::Unknown;
+        let prompt_empty_first_run = first_run && chosen.is_none() && shown.all.is_empty();
+        let prompt_chooser = chosen.is_none() && !shown.all.is_empty();
+
+        (prompt_empty_first_run, prompt_chooser, run_click, is_connected, needs_fallback)
+    };
 
     unsafe {
-        // The battery level changes without telling anyone, so look once a minute while connected.
-        if mine.as_ref().is_some_and(|mine| mine.link == Link::Connected) {
+        if is_connected {
             SetTimer(Some(window), BATTERY_CHECK, 60_000, None);
         } else {
             _ = KillTimer(Some(window), BATTERY_CHECK);
         }
-        // On a first run, ask which headphones to control as soon as there are some.
-        if chosen.is_none() && !all.is_empty() {
+        if needs_fallback {
+            SetTimer(Some(window), FALLBACK_REFRESH, FALLBACK_INTERVAL_MS, None);
+        } else {
+            _ = KillTimer(Some(window), FALLBACK_REFRESH);
+        }
+        if should_prompt_chooser {
             _ = PostMessageW(Some(window), CHOOSE, WPARAM(0), LPARAM(0));
         }
     }
 
-    let mut shown = state();
-    *shown = Shown { all, mine, ..*shown };
-    drop(shown);
     draw(window);
+
+    if should_prompt_first_run {
+        choose(window);
+    }
+    if run_click {
+        perform_toggle(window);
+    }
+}
+
+/// Preserves an explicitly chosen device across temporary disappearances rather than silently
+/// switching to a different paired device.
+fn resolve_selection(
+    chosen: Option<&str>,
+    all: &[Headphones],
+    last_chosen_name: Option<&str>,
+) -> Selected {
+    if let Some(chosen_id) = chosen {
+        if let Some(found) = all.iter().find(|h| bluetooth::same_device_id(&h.id, chosen_id)) {
+            Selected::Found(found.clone())
+        } else {
+            Selected::Missing {
+                id: chosen_id.to_string(),
+                name: last_chosen_name.map(str::to_string),
+            }
+        }
+    } else if let Some(first) = all.first() {
+        Selected::Found(first.clone())
+    } else {
+        Selected::None
+    }
 }
 
 /// Starts the spinner for something that takes a while.
@@ -193,7 +466,7 @@ fn spin(window: HWND) {
 
     if finished {
         settle(window);
-        refresh(window);
+        request_refresh(false);
     } else {
         draw(window);
     }
@@ -208,15 +481,14 @@ fn settle(window: HWND) {
 /// Puts the icon and its tooltip in the tray, as they should look right now.
 fn draw(window: HWND) {
     let shown = state();
-    let link = shown.mine.as_ref().map_or(Link::Unavailable, |mine| mine.link);
-    let tip = describe(shown.mine.as_ref(), shown.busy);
+    let (appearance, tip) = present_status(shown.scan_ok, &shown.selected, shown.radio, shown.busy);
     let turn = (shown.frame % FRAMES_PER_TURN) as f32 / FRAMES_PER_TURN as f32;
 
-    let (link, spin) = match shown.busy {
-        Busy::No => (link, None),
-        Busy::Connecting => (link, Some(turn)),
+    let (appearance, spin) = match shown.busy {
+        Busy::No => (appearance, None),
+        Busy::Connecting => (appearance, Some(turn)),
         // Headphones on their way out keep looking connected until the spinner stops.
-        Busy::Disconnecting => (Link::Connected, Some(-turn)),
+        Busy::Disconnecting => (Appearance::Connected, Some(-turn)),
     };
     drop(shown);
 
@@ -225,7 +497,7 @@ fn draw(window: HWND) {
         let mut icon = tray_icon(window);
         icon.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
         icon.uCallbackMessage = CLICKED;
-        icon.hIcon = glyph::icon(link, settings::light_taskbar(), size, spin).unwrap_or_default();
+        icon.hIcon = glyph::icon(appearance, settings::light_taskbar(), size, spin).unwrap_or_default();
         write(&mut icon.szTip, &tip);
 
         if !Shell_NotifyIconW(NIM_MODIFY, &icon).as_bool() {
@@ -235,40 +507,152 @@ fn draw(window: HWND) {
     }
 }
 
-fn describe(headphones: Option<&Headphones>, busy: Busy) -> String {
-    let Some(Headphones { name, link, battery, .. }) = headphones else {
-        return "No Bluetooth headphones paired".into();
+/// Pure status presentation combining audio endpoint state with independent Bluetooth radio state.
+fn present_status(
+    scan_ok: bool,
+    selected: &Selected,
+    radio: RadioStatus,
+    busy: Busy,
+) -> (Appearance, String) {
+    let label = selected.name().unwrap_or("Selected headphones");
+
+    match busy {
+        Busy::Connecting => return (Appearance::Disconnected, format!("{label} · Connecting…")),
+        Busy::Disconnecting => return (Appearance::Connected, format!("{label} · Disconnecting…")),
+        Busy::No => {}
+    }
+
+    // Active playback remains visibly connected even when radio status is unknown.
+    if let Selected::Found(Headphones { name, link: Link::Connected, battery, .. }) = selected {
+        let tip = match battery {
+            Some(level) => format!("{name} · Connected · {level}%"),
+            None => format!("{name} · Connected"),
+        };
+        return (Appearance::Connected, tip);
+    }
+
+    if !scan_ok {
+        return match radio {
+            RadioStatus::Off => (
+                Appearance::RadioOff,
+                "Bluetooth is off · Unable to check audio devices".into(),
+            ),
+            RadioStatus::Disabled => (
+                Appearance::RadioOff,
+                "Bluetooth is disabled · Unable to check audio devices".into(),
+            ),
+            _ => (Appearance::Unavailable, "Unable to check Bluetooth audio devices".into()),
+        };
+    }
+
+    match radio {
+        RadioStatus::Off => {
+            let tip = match selected.name() {
+                Some(name) => format!("{name} · Bluetooth is off"),
+                None => "Bluetooth is off".into(),
+            };
+            return (Appearance::RadioOff, tip);
+        }
+        RadioStatus::Disabled => {
+            let tip = match selected.name() {
+                Some(name) => format!("{name} · Bluetooth is disabled"),
+                None => "Bluetooth is disabled".into(),
+            };
+            return (Appearance::RadioOff, tip);
+        }
+        RadioStatus::NoAdapter => {
+            return (Appearance::Unavailable, "No Bluetooth adapter found".into());
+        }
+        RadioStatus::On | RadioStatus::Unknown => {}
+    }
+
+    let unknown_suffix = if radio == RadioStatus::Unknown {
+        " · Bluetooth status unknown"
+    } else {
+        ""
     };
-    match (busy, link, battery) {
-        (Busy::Connecting, ..) => format!("{name} · Connecting…"),
-        (Busy::Disconnecting, ..) => format!("{name} · Disconnecting…"),
-        (_, Link::Connected, Some(level)) => format!("{name} · Connected · {level}%"),
-        (_, Link::Connected, None) => format!("{name} · Connected"),
-        (_, Link::Disconnected, _) => format!("{name} · Not connected"),
-        (_, Link::Unavailable, _) => format!("{name} · Bluetooth is off"),
+
+    match selected {
+        Selected::Found(Headphones { name, link: Link::Disconnected, .. }) => {
+            (Appearance::Disconnected, format!("{name} · Not connected"))
+        }
+        Selected::Found(Headphones { name, link: Link::CaptureOnly, .. }) => (
+            Appearance::Unavailable,
+            format!("{name} · Playback unavailable (mic active)"),
+        ),
+        Selected::Found(Headphones { name, link: Link::Unavailable, .. }) => (
+            Appearance::Unavailable,
+            format!("{name} · Unavailable{unknown_suffix}"),
+        ),
+        Selected::Missing { name, .. } => {
+            let name = name.as_deref().unwrap_or("Selected headphones");
+            (Appearance::Unavailable, format!("{name} · Unavailable{unknown_suffix}"))
+        }
+        Selected::None => (
+            Appearance::Unavailable,
+            format!("No Bluetooth headphones found{unknown_suffix}"),
+        ),
+        Selected::Found(Headphones { link: Link::Connected, .. }) => unreachable!(),
+    }
+}
+
+/// Refreshes state off the UI thread before acting on a click or shortcut press.
+fn toggle(window: HWND) {
+    let mut shown = state();
+    if shown.busy != Busy::No || shown.pending_click {
+        return;
+    }
+    shown.pending_click = true;
+    let worker = shown.worker.as_ref().map(WorkerSignal::clone_handle);
+    drop(shown);
+
+    if let Some(worker) = worker {
+        worker.request(true);
+    } else {
+        state().pending_click = false;
+        perform_toggle(window);
     }
 }
 
 /// A click on the icon or a press of the keyboard shortcut: connect if disconnected,
 /// disconnect if connected.
-fn toggle(window: HWND) {
+fn perform_toggle(window: HWND) {
     let shown = state();
-    let (mine, busy) = (shown.mine.clone(), shown.busy);
+    let (selected, busy, radio) = (shown.selected.clone(), shown.busy, shown.radio);
     drop(shown);
 
-    match mine {
-        _ if busy != Busy::No => {}
-        Some(Headphones { id, link: Link::Connected, .. }) => {
+    if busy != Busy::No {
+        return;
+    }
+    if matches!(radio, RadioStatus::Off | RadioStatus::Disabled | RadioStatus::NoAdapter)
+        && !selected.found().is_some_and(|h| h.link == Link::Connected)
+    {
+        open_bluetooth_settings();
+        return;
+    }
+
+    match selected {
+        Selected::Found(Headphones { id, link: Link::Connected, .. }) => {
             start(window, Busy::Disconnecting);
             bluetooth::disconnect(&id);
         }
-        Some(Headphones { id, link: Link::Disconnected, .. }) => {
+        Selected::Found(Headphones { id, link: Link::Disconnected, .. }) => {
             start(window, Busy::Connecting);
 
             // Connecting takes a few seconds, so it happens off to the side.
             let address = window.0 as usize;
             let started = std::thread::Builder::new().spawn(move || unsafe {
+                _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let worked = bluetooth::connect(&id);
+                if worked
+                    && let Ok(all) = bluetooth::scan()
+                    && let Some(speaker) = all
+                        .into_iter()
+                        .find(|h| bluetooth::same_device_id(&h.id, &id))
+                        .and_then(|h| h.speaker)
+                {
+                    _ = bluetooth::make_default(&speaker);
+                }
                 _ = PostMessageW(Some(HWND(address as _)), CONNECTED, WPARAM(worked as usize), LPARAM(0));
             });
             if started.is_err() {
@@ -282,28 +666,44 @@ fn toggle(window: HWND) {
 /// The attempt to connect has finished, one way or the other.
 fn connected(window: HWND, worked: bool) {
     settle(window);
-    refresh(window);
+    request_refresh(false);
 
-    let Some(mine) = state().mine.clone() else { return };
-    if !worked {
-        notify(window, &mine.name, "Couldn't connect. Are they switched on and nearby?");
-    } else if let Some(speaker) = mine.speaker {
-        _ = bluetooth::make_default(&speaker);
+    if !worked
+        && let Some(name) = state().selected.name().map(str::to_string)
+    {
+        notify(window, &name, "Couldn't connect. Are they switched on and nearby?");
     }
 }
 
 /// Asks which headphones the icon should stand for, and remembers the answer.
 fn choose(window: HWND) {
     let mut shown = state();
-    if shown.all.is_empty() {
+    if !shown.scan_ok {
         drop(shown);
-        return notify(window, "pods", "Pair your Bluetooth headphones with Windows, then click this icon.");
+        return notify(
+            window,
+            "pods",
+            "Couldn't read Windows audio devices. Open Bluetooth settings or try again.",
+        );
+    }
+    if shown.all.is_empty() {
+        let radio = shown.radio;
+        drop(shown);
+        let text = match radio {
+            RadioStatus::Off => "Bluetooth is turned off. Turn on Bluetooth in Windows settings.",
+            RadioStatus::Disabled => "Bluetooth is disabled in Windows.",
+            RadioStatus::NoAdapter => "No Bluetooth adapter was found on this PC.",
+            RadioStatus::On | RadioStatus::Unknown => {
+                "No Bluetooth headphones found. Pair headphones in Windows Bluetooth settings, then click this icon."
+            }
+        };
+        return notify(window, "pods", text);
     }
     if shown.asking {
         return;
     }
     shown.asking = true;
-    let (mut all, mine) = (shown.all.clone(), shown.mine.clone());
+    let (mut all, current) = (shown.all.clone(), shown.selected.id().map(str::to_string));
     drop(shown);
 
     // Leave out headphones that can't be reached at all, unless that is every one of them.
@@ -313,7 +713,6 @@ fn choose(window: HWND) {
 
     // Closing the window without choosing keeps whatever the icon stands for now.
     let first_time = settings::chosen().is_none();
-    let current = mine.map(|mine| mine.id);
     let answer = chooser::ask(&all, current.as_deref());
 
     // On the first run, bring the icon out onto the taskbar. Windows only notices when the
@@ -327,7 +726,7 @@ fn choose(window: HWND) {
     }
 
     state().asking = false;
-    refresh(window);
+    request_refresh(false);
 }
 
 fn show_menu(window: HWND) {
@@ -447,5 +846,94 @@ fn allow_dark_menu() {
             let set_preferred_app_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(set_preferred_app_mode);
             set_preferred_app_mode(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(id: &str, name: &str, link: Link, battery: Option<u8>) -> Headphones {
+        Headphones {
+            id: id.into(),
+            name: name.into(),
+            link,
+            speaker: (link == Link::Connected).then(|| "speaker-id".into()),
+            battery,
+            last_connected: 1,
+        }
+    }
+
+    #[test]
+    fn chosen_device_is_preserved_when_temporarily_missing() {
+        let other = sample("{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}", "Other", Link::Disconnected, None);
+        let selected = resolve_selection(
+            Some("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"),
+            &[other],
+            Some("My Headphones"),
+        );
+        assert_eq!(
+            selected,
+            Selected::Missing {
+                id: "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}".into(),
+                name: Some("My Headphones".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn connected_playback_stays_visible_even_when_radio_is_unknown() {
+        let h = sample("{1}", "Travis's headphones", Link::Connected, Some(85));
+        let (appearance, tip) = present_status(true, &Selected::Found(h), RadioStatus::Unknown, Busy::No);
+        assert_eq!(appearance, Appearance::Connected);
+        assert_eq!(tip, "Travis's headphones · Connected · 85%");
+    }
+
+    #[test]
+    fn unavailable_device_never_claims_bluetooth_is_off_unless_radio_is_confirmed_off() {
+        let h = sample("{1}", "Travis's headphones", Link::Unavailable, None);
+
+        let (app_on, tip_on) = present_status(true, &Selected::Found(h.clone()), RadioStatus::On, Busy::No);
+        assert_eq!(app_on, Appearance::Unavailable);
+        assert_eq!(tip_on, "Travis's headphones · Unavailable");
+
+        let (app_unk, tip_unk) = present_status(true, &Selected::Found(h.clone()), RadioStatus::Unknown, Busy::No);
+        assert_eq!(app_unk, Appearance::Unavailable);
+        assert_eq!(tip_unk, "Travis's headphones · Unavailable · Bluetooth status unknown");
+
+        let (app_off, tip_off) = present_status(true, &Selected::Found(h.clone()), RadioStatus::Off, Busy::No);
+        assert_eq!(app_off, Appearance::RadioOff);
+        assert_eq!(tip_off, "Travis's headphones · Bluetooth is off");
+
+        let (app_dis, tip_dis) = present_status(true, &Selected::Found(h), RadioStatus::Disabled, Busy::No);
+        assert_eq!(app_dis, Appearance::RadioOff);
+        assert_eq!(tip_dis, "Travis's headphones · Bluetooth is disabled");
+    }
+
+    #[test]
+    fn capture_only_does_not_claim_connected_playback() {
+        let h = sample("{1}", "Travis's headphones", Link::CaptureOnly, None);
+        let (appearance, tip) = present_status(true, &Selected::Found(h), RadioStatus::On, Busy::No);
+        assert_eq!(appearance, Appearance::Unavailable);
+        assert_eq!(tip, "Travis's headphones · Playback unavailable (mic active)");
+    }
+
+    #[test]
+    fn empty_scan_and_scan_errors_and_no_adapter_are_distinct_and_truthful() {
+        let (app_none, tip_none) = present_status(true, &Selected::None, RadioStatus::On, Busy::No);
+        assert_eq!(app_none, Appearance::Unavailable);
+        assert_eq!(tip_none, "No Bluetooth headphones found");
+
+        let (app_unk, tip_unk) = present_status(true, &Selected::None, RadioStatus::Unknown, Busy::No);
+        assert_eq!(app_unk, Appearance::Unavailable);
+        assert_eq!(tip_unk, "No Bluetooth headphones found · Bluetooth status unknown");
+
+        let (app_no_hw, tip_no_hw) = present_status(true, &Selected::None, RadioStatus::NoAdapter, Busy::No);
+        assert_eq!(app_no_hw, Appearance::Unavailable);
+        assert_eq!(tip_no_hw, "No Bluetooth adapter found");
+
+        let (app_err, tip_err) = present_status(false, &Selected::None, RadioStatus::On, Busy::No);
+        assert_eq!(app_err, Appearance::Unavailable);
+        assert_eq!(tip_err, "Unable to check Bluetooth audio devices");
     }
 }

@@ -8,16 +8,36 @@ Connect headphones in one click.
 
 | Download | Source | Bytes |
 | --- | --- | ---: |
-| [**pods.exe**](dist/pods.exe?raw=true) | [Rust, x64](pods/) | 86,016 |
+| [**pods.exe**](dist/pods.exe?raw=true) | [Rust, x64](pods/) | 107,520 |
+| [**pods-arm64.exe**](dist/pods-arm64.exe?raw=true) | [Rust, ARM64](pods/) | 110,592 |
+
+Choose the build matching your Windows architecture so Windows Radio status reporting works natively.
 
 ### Features
 
-- The [tray icon]([https://support.microsoft.com/en-us/windows/experience/personalization/customize-the-taskbar-in-windows](https://support.microsoft.com/en-us/windows/experience/personalization/customize-the-taskbar-in-windows#:~:text=To%20customize%20the%20system%20tray%20area%3A)) shows connection status, matches the taskbar theme, and spins as connections change.
+- The [tray icon]([https://support.microsoft.com/en-us/windows/experience/personalization/customize-the-taskbar-in-windows](https://support.microsoft.com/en-us/windows/experience/personalization/customize-the-taskbar-in-windows#:~:text=To%20customize%20the%20system%20tray%20area%3A)) shows connection status, matches the taskbar theme, and spins as connections change. It shows the crossed-out icon only when Windows confirms Bluetooth is off or disabled, and uses a neutral unavailable state when headphones or radio status cannot be confirmed.
 - Click to connect and route audio to your headphones. Click again to disconnect.
 - Hover for the name and battery level (if available).
 - Right-click to choose headphones or open Bluetooth settings.
 - Set a keyboard shortcut to connect or disconnect from anywhere.
 - Toggle **Start with Windows**.
+
+### Build and validate
+
+From `pods/` (uses the pinned nightly toolchain in `pods/rust-toolchain.toml` with MSVC build tools and the Windows SDK):
+
+```powershell
+cargo test --target x86_64-pc-windows-msvc
+cargo test --target aarch64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
+cargo build --release --target aarch64-pc-windows-msvc
+```
+
+To run a read-only hardware discovery and radio check on your current PC without changing Bluetooth state:
+
+```powershell
+cargo test live_read_only_snapshot -- --ignored --nocapture
+```
 
 ### Uninstall
 
